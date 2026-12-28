@@ -272,35 +272,94 @@ def _published_estimate(dyn, prepared, config, out, recorder):
         saved = json.load(fh)["alf_biases"]
     biases = alf_published.Biases(sum(nsubs), *(saved[k] for k in "bcxs"))
     chunks = [c for c in np.array_split(lam, max(1, int(cfg["chunks"]))) if len(c)]
-    result = alf_published.endpoint_free_energies(chunks, biases, nsubs, dyn.temperature, cutoff=cfg["cutoff"])
+    # One run split into chunks: the chunks are correlated, so they count as a single independent run and
+    # the estimator withholds the error bar rather than bootstrapping one trajectory against itself.
+    result = alf_published.endpoint_free_energies(chunks, biases, nsubs, dyn.temperature, cutoff=cfg["cutoff"],
+                                                 run_index=[0] * len(chunks))
     names = [n for site in prepared.mapping.sites for n in site.block_names]
     result["labels"] = ["+".join(names[i] for i in combo) for combo in result["combos"]]
-    result["dG_kJ"] = [v * alf_published.KCAL for v in result["dG_kcal"]]
-    result["err_kJ"] = [v * alf_published.KCAL for v in result["err_kcal"]]
+    to_kJ = lambda xs: [None if v is None else v * alf_published.KCAL for v in xs]
+    result["dG_kJ"] = to_kJ(result["dG_kcal"])
+    result["err_kJ"] = to_kJ(result["err_kcal"])
     result["frac_endpoint"] = (lam > cfg["cutoff"]).mean(axis=0).tolist()
     with open(os.path.join(out, "dG.json"), "w") as fh:
         json.dump(result, fh, indent=1)
-    print("dG vs first block (kJ/mol):", {l: f"{g:.2f} +/- {e:.2f}" for l, g, e in
-                                          zip(result["labels"], result["dG_kJ"], result["err_kJ"])}, flush=True)
+    ref = result["labels"][result["reference"]]
+    shown = {}
+    for l, g, e in zip(result["labels"], result["dG_kJ"], result["err_kJ"]):
+        shown[l] = "unsampled" if g is None else f"{g:.2f}" + (f" +/- {e:.2f}" if e is not None else " (no error bar)")
+    print(f"dG vs {ref} (kJ/mol):", shown, flush=True)
+    unsampled = [l for l, g in zip(result["labels"], result["dG_kJ"]) if g is None]
+    if unsampled:
+        print(f"  unsampled (no endpoint frames, no estimate): {', '.join(unsampled)}", flush=True)
+    thin = [l for l, g, e in zip(result["labels"], result["dG_kJ"], result["err_kJ"]) if g is not None and e is None]
+    if thin:
+        print(f"  no error bar for {', '.join(thin)}: fewer than two independent runs reached it", flush=True)
 
 
 def workdir_of(out):
     return os.path.dirname(os.path.abspath(out))
 
 
-def ddg(complex_json, free_json, out=None):
+def ddg(complex_json, free_json, out=None, ref=None):
+    """ddG_bind per state from the two legs' dG.json, both re-referenced to one common state.
+
+    Each leg picks its own reference, so its dG column can hang off a different state; subtracting the two
+    columns would then mix two zero points. The absolute column is what the legs share, so both legs are
+    re-referenced here, against a state that both of them sampled (by default the one with the most
+    endpoint frames in the two legs together)."""
     with open(complex_json) as fh:
         cplx = json.load(fh)
     with open(free_json) as fh:
         free = json.load(fh)
     if cplx["labels"] != free["labels"]:
         raise SystemExit(f"legs have different states: {cplx['labels']} vs {free['labels']}")
-    rows = []
-    for l, gc, ec, gf, ef in zip(cplx["labels"], cplx["dG_kJ"], cplx["err_kJ"], free["dG_kJ"], free["err_kJ"]):
-        d, e = gc - gf, (ec ** 2 + ef ** 2) ** 0.5
-        rows.append({"state": l, "ddG_kJ": d, "err_kJ": e, "ddG_kcal": d / 4.184, "err_kcal": e / 4.184,
-                     "complex_kJ": gc, "free_kJ": gf})
-        print(f"{l:12s} ddG_bind = {d:8.2f} +/- {e:5.2f} kJ/mol  ({d / 4.184:6.2f} +/- {e / 4.184:4.2f} kcal/mol)")
+    labels = cplx["labels"]
+    abs_c, abs_f = cplx["abs_kcal"], free["abs_kcal"]
+    both = [i for i in range(len(labels)) if abs_c[i] is not None and abs_f[i] is not None]
+    if not both:
+        raise SystemExit("no state reached its endpoint in both legs, so there is nothing to reference to")
+    if ref is None:
+        i_ref = max(both, key=lambda i: cplx["total_counts"][i] + free["total_counts"][i])
+    else:
+        if ref not in labels:
+            raise SystemExit(f"--ref {ref!r} is not one of the states: {', '.join(labels)}")
+        i_ref = labels.index(ref)
+        if i_ref not in both:
+            raise SystemExit(f"--ref {ref!r} was not sampled in both legs (endpoint counts: complex "
+                             f"{cplx['total_counts'][i_ref]}, free {free['total_counts'][i_ref]})")
+    print(f"ddG_bind relative to {labels[i_ref]}, both legs re-referenced to it")
+    rows, unsampled, thin = [], [], []
+    for i, l in enumerate(labels):
+        if i not in both:
+            unsampled.append(l)
+            rows.append({"state": l, "ddG_kJ": None, "err_kJ": None, "ddG_kcal": None, "err_kcal": None,
+                         "complex_kJ": None, "free_kJ": None, "reference": labels[i_ref]})
+            print(f"{l:12s} ddG_bind = unsampled (no endpoint frames in one of the legs)")
+            continue
+        gc = (abs_c[i] - abs_c[i_ref]) * 4.184
+        gf = (abs_f[i] - abs_f[i_ref]) * 4.184
+        d = gc - gf
+        # The legs' error bars were bootstrapped against each leg's own reference. Where that is not the
+        # state the table is quoted against, they do not belong to this number, so they are withheld.
+        ec, ef = cplx["err_kJ"][i], free["err_kJ"][i]
+        moved = cplx["reference"] != i_ref or free["reference"] != i_ref
+        e = None if (moved or ec is None or ef is None) else (ec ** 2 + ef ** 2) ** 0.5
+        if e is None and i != i_ref:
+            thin.append(l)
+        rows.append({"state": l, "ddG_kJ": d, "err_kJ": e, "ddG_kcal": d / 4.184,
+                     "err_kcal": None if e is None else e / 4.184, "complex_kJ": gc, "free_kJ": gf,
+                     "reference": labels[i_ref]})
+        bar = f" +/- {e:5.2f} kJ/mol  ({d / 4.184:6.2f} +/- {e / 4.184:4.2f} kcal/mol)" if e is not None \
+            else f" kJ/mol  ({d / 4.184:6.2f} kcal/mol), no error bar"
+        print(f"{l:12s} ddG_bind = {d:8.2f}{bar}")
+    if unsampled:
+        print(f"  unsampled in one of the legs, so no estimate: {', '.join(unsampled)}")
+    if thin:
+        print(f"  no error bar for {', '.join(thin)}: the legs' bootstraps were quoted against "
+              f"{labels[cplx['reference']]} (complex) and {labels[free['reference']]} (free), not "
+              f"{labels[i_ref]}, or one leg reached the state in fewer than two independent runs. "
+              f"Re-run the estimate with reference={labels[i_ref]!r} on both legs for a bar on this row.")
     if out:
         with open(out, "w") as fh:
             json.dump(rows, fh, indent=1)
@@ -450,9 +509,17 @@ COMMANDS = {"prepare": prepare, "alf": alf, "run": run, "all": run_all, "check-g
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "ddg":
-        if len(argv) < 3:
-            raise SystemExit("usage: openmm-ld ddg <complex run/dG.json> <free run/dG.json> [out.json]")
-        ddg(argv[1], argv[2], argv[3] if len(argv) > 3 else None)
+        rest, ref = list(argv[1:]), None
+        if "--ref" in rest:
+            k = rest.index("--ref")
+            if k + 1 >= len(rest):
+                raise SystemExit("--ref needs a state label")
+            ref = rest.pop(k + 1)
+            rest.pop(k)
+        if len(rest) < 2:
+            raise SystemExit("usage: openmm-ld ddg <complex run/dG.json> <free run/dG.json> [out.json] "
+                             "[--ref STATE]")
+        ddg(rest[0], rest[1], rest[2] if len(rest) > 2 else None, ref=ref)
         return 0
     parser = argparse.ArgumentParser(prog="openmm-ld", description="Multisite lambda dynamics on OpenMM.")
     parser.add_argument("command", choices=sorted(COMMANDS), help="what to do")

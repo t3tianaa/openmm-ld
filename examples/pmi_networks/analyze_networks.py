@@ -53,28 +53,13 @@ REFERENCE = {"val": "ASN+WT", "exp": "ASN+WT+WT"}
 ADDITIVITY = {"exp": (["WT+WT+WT", "ASN+GLN+WT", "ASN+WT+MET"], "WT+GLN+MET")}
 
 
-def combine_replicas(G, kT):
-    """Exponential average of per-replica free energies, per state, on the absolute scale.
-
-    The published estimator ends by subtracting its first combination, which makes every state NaN as
-    soon as that one combination is unsampled in a leg -- one missing state destroys the other eleven.
-    Nothing here subtracts anything: states keep their own value, an unsampled one stays infinite, and
-    the caller picks the reference it wants.
-    """
-    out = np.full(G.shape[1], np.inf)
-    good = np.isfinite(G).any(axis=0)
-    if good.any():
-        g = G[:, good]
-        gmin = np.nanmin(np.where(np.isfinite(g), g, np.inf), axis=0)
-        with np.errstate(over="ignore", invalid="ignore"):
-            out[good] = gmin - kT * np.log(np.mean(np.exp(-(g - gmin) / kT), axis=0))
-    return out
-
-
-def leg_estimate(workdir):
+def leg_estimate(workdir, reference):
     """A leg's production replicas: (labels, dG kcal/mol, bootstrap error, endpoint counts, n replicas).
 
-    dG is on the leg's own absolute scale; analyze() references it. An unsampled state is +inf.
+    dG is relative to `reference`, the state the table is quoted against, so the leg's bootstrap hangs
+    off that state too. An unsampled state is NaN. The arithmetic is the published estimator's
+    (openmm_ld.alf_published.endpoint_free_energies), which pools each state on its own absolute scale,
+    divides each replica by its own sample count, and withholds the bar from a state one replica reached.
     """
     from openmm_ld import alf_published
     from openmm_ld.prepared import load_prepared
@@ -97,50 +82,19 @@ def leg_estimate(workdir):
     if not lambda_runs:
         raise SystemExit(f"{workdir}: no run*/lambda.dat yet")
 
-    # G_i = b_i - kT ln (P_i / N) per replica, on the absolute scale. The published estimator uses the raw
-    # endpoint count, which is only valid when every run is the same length: a run of twice the length
-    # lowers every G in it by kT ln 2, and the exponential average over replicas then weights the longer
-    # run as though it were a lower free energy. Dividing by that run's own sample count removes it, which
-    # makes replicas of different production lengths comparable. Within one replica the correction is the
-    # same for every state, so it cancels in any ddG and nothing computed before this change moves.
-    kT = alf_published.KB_KCAL * 300.0
-    nblocks = sum(nsubs)
-    starts = np.cumsum([0] + list(nsubs[:-1]))
-    combos = [()]
-    for s in range(len(nsubs)):
-        combos = [c + (starts[s] + k,) for c in combos for k in range(nsubs[s])]
-    G = np.zeros((len(lambda_runs), len(combos)))
-    counts = np.zeros((len(lambda_runs), len(combos)), dtype=int)
-    for j, combo in enumerate(combos):
-        L = np.zeros(nblocks)
-        L[list(combo)] = 1
-        e_end = float(biases.energy(L)[0])
-        for r, lam in enumerate(lambda_runs):
-            P = int(np.sum(np.all(lam[:, list(combo)] > 0.99, axis=1)))
-            counts[r, j] = P
-            G[r, j] = -e_end - kT * np.log(P / len(lam)) if P > 0 else np.inf
-
-    value = combine_replicas(G, kT)
-    coverage = np.isfinite(G).sum(axis=0)    # replicas in which this state reached its endpoint
-    error = np.full(len(combos), np.nan)
-    if len(lambda_runs) > 1:                 # bootstrap over the replicas, on the absolute scale
-        rng = np.random.default_rng(2401)
-        nf = len(lambda_runs)
-        boot = np.array([combine_replicas(G[rng.integers(0, nf, nf)], kT) for _ in range(1000)])
-        # A resample that draws none of the replicas holding a state is UNDEFINED for that state, not
-        # zero-width. np.std propagates the NaN, which silently throws away the error bar of every
-        # state missing from even one replica -- with 3 replicas a given one is absent from (2/3)^3 =
-        # 30% of resamples, so that is most of them. Take the spread over the defined resamples.
-        # With coverage 1 every defined resample repeats the same single replica, so that spread is
-        # exactly 0, which is not an error bar; those stay NaN and the table reports the coverage.
-        ok = coverage >= 2
-        if ok.any():
-            with np.errstate(invalid="ignore"):
-                error[ok] = np.nanstd(np.where(np.isfinite(boot[:, ok]), boot[:, ok], np.nan), axis=0)
-
     names = [n for site in prepared.mapping.sites for n in site.block_names]
+    combos = alf_published.combination_blocks(nsubs)
     labels = ["+".join(names[i] for i in combo) for combo in combos]
-    return labels, value, error, counts.sum(axis=0), len(lambda_runs), coverage
+    if reference not in labels:
+        raise SystemExit(f"{workdir}: the reference state {reference} is not one of {labels}")
+    try:
+        result = alf_published.endpoint_free_energies(lambda_runs, biases, nsubs, 300.0, cutoff=0.99,
+                                                     reference=labels.index(reference))
+    except ValueError as exc:
+        raise SystemExit(f"{workdir}: {exc}")
+    nan = lambda xs: np.array([np.nan if v is None else v for v in xs], dtype=float)
+    return (labels, nan(result["dG_kcal"]), nan(result["err_kcal"]), np.array(result["total_counts"]),
+            len(lambda_runs), np.array(result["coverage"]))
 
 
 def analyze(net):
@@ -150,13 +104,13 @@ def analyze(net):
         if not os.path.isdir(wd):
             print(f"[{net}] {os.path.basename(wd)} is not there yet; skipping")
             return
-    lab_f, g_f, e_f, n_f, reps_f, cov_f = leg_estimate(free)
-    lab_c, g_c, e_c, n_c, reps_c, cov_c = leg_estimate(cplx)
+    lab_f, g_f, e_f, n_f, reps_f, cov_f = leg_estimate(free, REFERENCE[net])
+    lab_c, g_c, e_c, n_c, reps_c, cov_c = leg_estimate(cplx, REFERENCE[net])
     if lab_f != lab_c:
         raise SystemExit(f"[{net}] legs have different states:\n  free    {lab_f}\n  complex {lab_c}")
 
     with np.errstate(invalid="ignore"):
-        ddg = g_c - g_f                                 # each leg on its own absolute scale
+        ddg = g_c - g_f                                 # both legs already quoted against REFERENCE
     err = np.sqrt(np.nan_to_num(e_c, nan=0.0) ** 2 + np.nan_to_num(e_f, nan=0.0) ** 2)
     err[np.isnan(e_c) | np.isnan(e_f)] = np.nan
     ref = lab_f.index(REFERENCE[net])

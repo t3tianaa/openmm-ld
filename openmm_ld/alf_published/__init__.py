@@ -13,8 +13,9 @@ This is the bias-flattening algorithm used with BLaDE and CHARMM, not a re-deriv
 Units and signs. ALF works in kcal/mol with the bias energy E = -b.l - sum c l l - ...; the engine works in
 kJ/mol with U = +lambda_bias * l + k * (term). So engine coefficient = -KCAL * ALF coefficient.
 
-Production estimate (`estimate_dg`): ALF's postprocess. For each block, G = b - kT ln P(lambda > 0.99),
-relative to the site's first block, with bootstrap over independent runs (or over trajectory blocks).
+Production estimate (`endpoint_free_energies`): ALF's postprocess. For each substituent combination,
+G = b - kT ln (P(lambda > 0.99) / samples), pooled over the runs on the absolute scale and then quoted
+against one reference state, with a bootstrap over the independent runs.
 """
 from __future__ import annotations
 
@@ -387,36 +388,115 @@ def flatten(dyn, workdir, *, cycles=50, steps=25000, equil_steps=None, sample_ev
 # ---------------------------------------------------------------------------------------------------------
 # Production estimate (ALF postprocess / GetVariance, single site or several, nreps = 1)
 # ---------------------------------------------------------------------------------------------------------
-def endpoint_free_energies(lambda_runs, biases: Biases, nsubs, temperature, cutoff=0.99, n_boot=1000, seed=2401):
+def combination_blocks(nsubs):
+    """The substituent combinations, one block per site, in the order the estimator reports them.
+
+    nsubs : blocks per site. Returns a list of tuples of global block indices, the first site varying
+    slowest. Callers that label or re-reference the estimate need this same order, so it is exported."""
+    combos = [()]
+    starts = np.cumsum([0] + list(nsubs[:-1]))
+    for s in range(len(nsubs)):
+        combos = [c + (int(starts[s]) + k,) for c in combos for k in range(nsubs[s])]
+    return combos
+
+
+def pool_runs(G, kT):
+    """Pool per-run endpoint free energies (kcal/mol, absolute scale) into one value per state.
+
+    G : (nruns, nstates), +inf where a run never visited that state's endpoint. The pooled value is ALF's
+    exponential average over the runs. Each state is pooled on its own: a state no run reached stays +inf
+    and cannot touch any other. Nothing is subtracted here, so the result is still on the absolute scale."""
+    G = np.asarray(G, dtype=float)
+    out = np.full(G.shape[1], np.inf)
+    good = np.isfinite(G).any(axis=0)
+    if good.any():
+        g = G[:, good]
+        gmin = np.min(np.where(np.isfinite(g), g, np.inf), axis=0)
+        with np.errstate(over="ignore", invalid="ignore"):
+            out[good] = gmin - kT * np.log(np.mean(np.exp(-(g - gmin) / kT), axis=0))
+    return out
+
+
+def endpoint_free_energies(lambda_runs, biases: Biases, nsubs, temperature, cutoff=0.99, n_boot=1000,
+                           seed=2401, reference=None, run_index=None):
     """ALF's GetVariance for independent production runs at fixed biases (no replica exchange).
 
     lambda_runs : list of (n, nblocks) lambda arrays, one per independent run (or per trajectory chunk).
-    Returns (names-free) dict with, per substituent combination (one block per site), the free energy
-    (kcal/mol) relative to the first combination, its bootstrap error, and the endpoint counts."""
+    reference   : index into the combination list to quote the free energies against; by default the
+                  state with the most endpoint frames over all runs. ValueError if it is out of range or
+                  was never sampled.
+    run_index   : which independent run each entry of lambda_runs came from, so that chunks of one
+                  trajectory count as one run for the error bar. Default: one run per entry.
+
+    Per combination (one block per site, see combination_blocks) the result carries dG_kcal relative to
+    the reference, its bootstrap error, the absolute value, the per-run and total endpoint counts, the
+    number of independent runs that reached the state, and an "ok"/"unsampled" status. A state no run
+    reached is reported as unsampled, with dG_kcal None rather than a NaN that spreads to its neighbours;
+    a state fewer than two independent runs reached gets no error bar (None), because every bootstrap
+    draw behind it resamples the same trajectory and the spread would measure the resampling, not the
+    sampling."""
     kT = KB_KCAL * temperature
     nblocks = sum(nsubs)
-    starts = np.cumsum([0] + list(nsubs[:-1]))
-    combos = [()]
-    for s in range(len(nsubs)):
-        combos = [c + (starts[s] + k,) for c in combos for k in range(nsubs[s])]
+    combos = combination_blocks(nsubs)
     nf = len(lambda_runs)
+    if run_index is None:
+        run_index = list(range(nf))
+    run_index = list(run_index)
+    if len(run_index) != nf:
+        raise ValueError(f"run_index has {len(run_index)} entries for {nf} lambda runs")
+    runs = sorted(set(run_index), key=run_index.index)
+    groups = [np.array([i for i, r in enumerate(run_index) if r == run], dtype=int) for run in runs]
+
     G = np.zeros((nf, len(combos)))
     counts = np.zeros((nf, len(combos)), dtype=int)
     for j, combo in enumerate(combos):
-        L = np.zeros(nblocks); L[list(combo)] = 1
+        L = np.zeros(nblocks)
+        L[list(combo)] = 1
         e_end = float(biases.energy(L)[0])
         for i, lam in enumerate(lambda_runs):
+            lam = np.atleast_2d(np.asarray(lam, dtype=float))
             P = int(np.sum(np.all(lam[:, list(combo)] > cutoff, axis=1)))
             counts[i, j] = P
-            G[i, j] = -e_end - kT * np.log(P) if P > 0 else np.inf
-    def combine(g):
-        gmin = np.min(g, axis=0)
-        with np.errstate(over="ignore", invalid="ignore"):
-            v = gmin - kT * np.log(np.mean(np.exp(-(g - gmin) / kT), axis=0))
-        return v - v[0]
-    value = combine(G)
-    rng = np.random.default_rng(seed)
-    boot = np.array([combine(G[rng.integers(0, nf, nf)]) for _ in range(n_boot)]) if nf > 1 else None
-    error = np.std(boot, axis=0) if boot is not None else np.full(len(combos), np.nan)
-    return {"combos": [list(map(int, c)) for c in combos], "dG_kcal": value.tolist(),
-            "err_kcal": error.tolist(), "counts": counts.tolist()}
+            # P / len(lam), not P: a run twice as long collects twice the endpoint frames, and the raw
+            # count would read that as kT ln 2 of free energy. Within one run the correction is the same
+            # for every state, so equal-length runs give exactly the answers the raw count gave.
+            G[i, j] = -e_end - kT * np.log(P / len(lam)) if P > 0 else np.inf
+
+    total = counts.sum(axis=0)
+    coverage = np.array([int(sum(bool(counts[g, j].sum()) for g in groups)) for j in range(len(combos))])
+    if reference is None:
+        ref = int(np.argmax(total))           # the best-sampled state, chosen after seeing the data
+    else:
+        ref = int(reference)
+        if not 0 <= ref < len(combos):
+            raise ValueError(f"reference {reference} is out of range for {len(combos)} combinations")
+        if total[ref] == 0:
+            raise ValueError(f"reference state {ref} ({list(combos[ref])}) has no endpoint frames, so "
+                             f"nothing can be quoted against it")
+
+    absolute = pool_runs(G, kT)
+    ok = np.isfinite(absolute)
+    dG = np.where(ok, absolute - absolute[ref], np.nan) if ok[ref] else np.full(len(combos), np.nan)
+
+    error = np.full(len(combos), np.nan)
+    if len(groups) > 1 and ok[ref]:
+        rng = np.random.default_rng(seed)
+        draws = [[] for _ in combos]
+        for _ in range(n_boot):
+            rows = np.concatenate([groups[k] for k in rng.integers(0, len(groups), len(groups))])
+            pooled = pool_runs(G[rows], kT)
+            if not np.isfinite(pooled[ref]):
+                continue                      # this resample never visited the reference: it defines no dG
+            rel = pooled - pooled[ref]
+            for j in range(len(combos)):      # a state missing from this draw is left out of it, not NaN
+                if np.isfinite(rel[j]):
+                    draws[j].append(rel[j])
+        for j in range(len(combos)):
+            if coverage[j] >= 2 and len(draws[j]) > 1:
+                error[j] = float(np.std(draws[j]))
+
+    none = lambda a: [None if not np.isfinite(v) else float(v) for v in a]
+    return {"combos": [list(map(int, c)) for c in combos], "dG_kcal": none(dG), "err_kcal": none(error),
+            "abs_kcal": none(absolute), "counts": counts.tolist(), "total_counts": total.tolist(),
+            "coverage": coverage.tolist(), "n_runs": len(groups), "reference": ref,
+            "status": ["ok" if v else "unsampled" for v in ok]}
